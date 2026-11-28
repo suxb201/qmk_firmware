@@ -97,7 +97,7 @@
 #endif
 
 #ifndef ENV_MAG_MIN_REST_VALUE
-#    define ENV_MAG_MIN_REST_VALUE 2500
+#    define ENV_MAG_MIN_REST_VALUE 2150
 #endif
 
 #ifndef ENV_MAG_MIN_STABLE_RATIO_PCT
