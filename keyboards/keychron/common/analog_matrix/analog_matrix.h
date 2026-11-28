@@ -80,6 +80,45 @@
 #    define ENV_MAG_MUTE_MAX_MS 3000
 #endif
 
+// v4: 2D spatial common-mode rejection (real-time degaussing for smooth moving magnetic fields)
+#ifndef ENV_MAG_CMR_INTERVAL_MS
+#    define ENV_MAG_CMR_INTERVAL_MS 5
+#endif
+
+#ifndef ENV_MAG_CMR_MAX_OFFSET
+#    define ENV_MAG_CMR_MAX_OFFSET 220
+#endif
+
+#ifndef ENV_MAG_CMR_EXCLUDE_PRESS
+#    define ENV_MAG_CMR_EXCLUDE_PRESS -200
+#endif
+
+#ifndef ENV_MAG_CMR_AGREE_DELTA
+#    define ENV_MAG_CMR_AGREE_DELTA 12
+#endif
+
+// v4: Localized zone mute radius (protects nearby keys without halting whole-board typing)
+#ifndef ENV_MAG_ZONE_RADIUS
+#    define ENV_MAG_ZONE_RADIUS 2
+#endif
+
+// v4: Ultra-gentle slow baseline drift tracker (active only while key is idle and released)
+#ifndef ENV_MAG_SLOW_DRIFT_INTERVAL_MS
+#    define ENV_MAG_SLOW_DRIFT_INTERVAL_MS 200
+#endif
+
+#ifndef ENV_MAG_SLOW_DRIFT_STABLE_MS
+#    define ENV_MAG_SLOW_DRIFT_STABLE_MS 1000
+#endif
+
+#ifndef ENV_MAG_SLOW_DRIFT_MIN
+#    define ENV_MAG_SLOW_DRIFT_MIN 4
+#endif
+
+#ifndef ENV_MAG_SLOW_DRIFT_MAX
+#    define ENV_MAG_SLOW_DRIFT_MAX 35
+#endif
+
 #ifndef ENV_MAG_UP_STABLE_MS
 #    define ENV_MAG_UP_STABLE_MS 350
 #endif

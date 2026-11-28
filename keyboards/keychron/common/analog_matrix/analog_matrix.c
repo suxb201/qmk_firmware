@@ -141,9 +141,14 @@ typedef struct {
 } env_mag_key_t;
 
 static env_mag_key_t env_mag[MATRIX_ROWS][MATRIX_COLS];
+static int16_t       env_mag_cmr[MATRIX_ROWS][MATRIX_COLS];
+static matrix_row_t  env_mag_zone_mute[MATRIX_ROWS];
 static uint32_t      env_mag_timer      = 0;
+static uint32_t      env_mag_cmr_timer  = 0;
+static uint32_t      env_mag_slow_timer = 0;
 static bool          env_mag_muted      = false;
 static uint32_t      env_mag_mute_start = 0;
+static uint32_t      env_mag_zone_start = 0;
 
 static void env_mag_init(void);
 
@@ -486,9 +491,28 @@ void calibration_validate(void) {
 
 static void env_mag_init(void) {
     memset(env_mag, 0, sizeof(env_mag));
-    env_mag_timer      = timer_read32();
+    memset(env_mag_cmr, 0, sizeof(env_mag_cmr));
+    memset(env_mag_zone_mute, 0, sizeof(env_mag_zone_mute));
+    uint32_t now       = timer_read32();
+    env_mag_timer      = now;
+    env_mag_cmr_timer  = now;
+    env_mag_slow_timer = now;
     env_mag_muted      = false;
     env_mag_mute_start = 0;
+    env_mag_zone_start = 0;
+}
+
+static inline void env_mag_rezero_key_ram(uint8_t r, uint8_t c, uint16_t raw) {
+    uint16_t new_zero = (raw > ZERO_TRAVEL_DEAD_ZONE) ? (raw - ZERO_TRAVEL_DEAD_ZONE) : raw;
+    apply_ram_zero_shift(r, c, new_zero);
+    env_mag_cmr[r][c] = 0;
+
+    analog_key_t *k = &analog_key_matrix[r][c];
+    k->value        = raw;
+    k->last_val     = raw;
+    k->travel       = 0;
+    k->last_travel  = 0;
+    k->state        = AKS_REGULAR_RELEASED;
 }
 
 static void env_mag_rezero_all_ram(void) {
@@ -497,16 +521,99 @@ static void env_mag_rezero_all_ram(void) {
             if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
             uint16_t raw = env_mag[r][c].latest_raw;
             if (raw < ENV_MAG_MIN_REST_VALUE || raw > VALID_ANALOG_RAW_VALUE_MAX) continue;
+            env_mag_rezero_key_ram(r, c, raw);
+        }
+    }
+    memset(env_mag_zone_mute, 0, sizeof(env_mag_zone_mute));
+    env_mag_zone_start = 0;
+}
 
-            uint16_t new_zero = (raw > ZERO_TRAVEL_DEAD_ZONE) ? (raw - ZERO_TRAVEL_DEAD_ZONE) : raw;
-            apply_ram_zero_shift(r, c, new_zero);
+static void env_mag_update_cmr(void) {
+    if (timer_elapsed32(env_mag_cmr_timer) < ENV_MAG_CMR_INTERVAL_MS) return;
+    env_mag_cmr_timer = timer_read32();
 
-            analog_key_t *k = &analog_key_matrix[r][c];
-            k->value        = raw;
-            k->last_val     = raw;
-            k->travel       = 0;
-            k->last_travel  = 0;
-            k->state        = AKS_REGULAR_RELEASED;
+    // Compute per-key residual against current RAM baseline
+    int16_t res[MATRIX_ROWS][MATRIX_COLS];
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+            if ((analog_matrix_mask[r] & (0x01U << c)) == 0) {
+                res[r][c] = 0;
+                continue;
+            }
+            uint16_t raw = env_mag[r][c].latest_raw;
+            if (raw < VALID_ANALOG_RAW_VALUE_MIN || raw > VALID_ANALOG_RAW_VALUE_MAX) {
+                res[r][c] = 0;
+                continue;
+            }
+            int32_t d = (int32_t)raw - ((int32_t)calib_values[r][c].zero_travel + ZERO_TRAVEL_DEAD_ZONE);
+            if (d > 2000) d = 2000;
+            if (d < -2000) d = -2000;
+            res[r][c] = (int16_t)d;
+        }
+    }
+
+    // 2D spatial common-mode background estimation via trimmed neighborhood median
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+            if ((analog_matrix_mask[r] & (0x01U << c)) == 0) {
+                env_mag_cmr[r][c] = 0;
+                continue;
+            }
+
+            int16_t vals[16];
+            uint8_t cnt = 0;
+            for (int8_t rad_c = 1; rad_c <= 2; rad_c++) {
+                cnt = 0;
+                for (int8_t dr = -1; dr <= 1; dr++) {
+                    int8_t nr = (int8_t)r + dr;
+                    if (nr < 0 || nr >= MATRIX_ROWS) continue;
+                    for (int8_t dc = -rad_c; dc <= rad_c; dc++) {
+                        if (dr == 0 && dc == 0) continue;
+                        int8_t nc = (int8_t)c + dc;
+                        if (nc < 0 || nc >= MATRIX_COLS) continue;
+                        if ((analog_matrix_mask[nr] & (0x01U << nc)) == 0) continue;
+                        int16_t rn = res[nr][nc];
+                        if (rn >= ENV_MAG_CMR_EXCLUDE_PRESS && cnt < 16) {
+                            vals[cnt++] = rn;
+                        }
+                    }
+                }
+                if (cnt >= 3) break;
+            }
+
+            if (cnt < 3) {
+                env_mag_cmr[r][c] = 0;
+                continue;
+            }
+
+            // Insertion sort (cnt <= 14)
+            for (uint8_t i = 1; i < cnt; i++) {
+                int16_t key = vals[i];
+                int8_t  j   = (int8_t)i - 1;
+                while (j >= 0 && vals[j] > key) {
+                    vals[j + 1] = vals[j];
+                    j--;
+                }
+                vals[j + 1] = key;
+            }
+
+            int16_t med       = vals[cnt / 2];
+            uint8_t pos_agree = 0;
+            uint8_t neg_agree = 0;
+            for (uint8_t i = 0; i < cnt; i++) {
+                if (vals[i] >= ENV_MAG_CMR_AGREE_DELTA) pos_agree++;
+                else if (vals[i] <= -ENV_MAG_CMR_AGREE_DELTA) neg_agree++;
+            }
+
+            // Require strict spatial coherence (4+ agreeing neighbors in dense 6+ neighborhoods)
+            uint8_t req_agree = (cnt >= 6) ? 4 : 3;
+            if ((med > 0 && pos_agree >= req_agree) || (med < 0 && neg_agree >= req_agree)) {
+                if (med > ENV_MAG_CMR_MAX_OFFSET) med = ENV_MAG_CMR_MAX_OFFSET;
+                if (med < -ENV_MAG_CMR_MAX_OFFSET) med = -ENV_MAG_CMR_MAX_OFFSET;
+                env_mag_cmr[r][c] = med;
+            } else {
+                env_mag_cmr[r][c] = 0;
+            }
         }
     }
 }
@@ -514,16 +621,17 @@ static void env_mag_rezero_all_ram(void) {
 static void env_mag_compensation_task(void) {
     if (cali_state != CALIB_OFF) {
         env_mag_muted = false;
+        memset(env_mag_zone_mute, 0, sizeof(env_mag_zone_mute));
         return;
     }
 
     // Fast per-scan (~1ms) magnetic transient guard: runs BEFORE socd_action() populates raw_matrix.
-    // Detects dipole magnetic fields moving across the keyboard and suppresses phantom keypresses
-    // immediately until the board settles and re-zeros in RAM.
-    uint8_t fast_up_keys   = 0;
-    uint8_t fast_down_mid  = 0;
-    bool    fast_deep_down = false;
-    int32_t max_up_delta   = 0;
+    // Distinguishes widespread board movement (full-board mute) from localized magnet approach (zone mute).
+    uint8_t      fast_up_keys   = 0;
+    uint8_t      fast_down_mid  = 0;
+    bool         fast_deep_down = false;
+    int32_t      max_up_delta   = 0;
+    matrix_row_t up_spike_mask[MATRIX_ROWS] = {0};
 
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
@@ -536,6 +644,7 @@ static void env_mag_compensation_task(void) {
 
             if (diff > ENV_MAG_TRANSIENT_UP_DELTA) {
                 fast_up_keys++;
+                up_spike_mask[r] |= (0x01U << c);
                 if (diff > max_up_delta) max_up_delta = diff;
             } else if (diff < -ENV_MAG_TRANSIENT_UP_DELTA) {
                 if (raw < ENV_MAG_MIN_REST_VALUE) {
@@ -548,21 +657,49 @@ static void env_mag_compensation_task(void) {
     }
 
     if (!env_mag_muted) {
-        bool mag_spike = (fast_up_keys >= 2) ||
-                         (max_up_delta >= ENV_MAG_TRANSIENT_SINGLE_UP) ||
-                         (fast_down_mid >= 6 && !fast_deep_down);
-        if (mag_spike) {
+        bool widespread = (fast_up_keys >= 5) ||
+                          ((fast_up_keys + fast_down_mid) >= 8 && fast_up_keys >= 1 && !fast_deep_down) ||
+                          (fast_down_mid >= 6 && !fast_deep_down);
+        bool localized  = (fast_up_keys >= 2) || (max_up_delta >= ENV_MAG_TRANSIENT_SINGLE_UP);
+
+        if (widespread) {
             env_mag_muted      = true;
             env_mag_mute_start = timer_read32();
+            memset(env_mag_zone_mute, 0, sizeof(env_mag_zone_mute));
+            env_mag_zone_start = 0;
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
                 for (uint8_t c = 0; c < MATRIX_COLS; c++) {
                     env_mag[r][c].stable_ref = env_mag[r][c].latest_raw;
                     env_mag[r][c].stable_ms  = 0;
                 }
             }
+        } else if (localized) {
+            // Mute only the local neighborhood around upward-spiking keys; keep rest of keyboard live!
+            bool had_zone = (env_mag_zone_start != 0);
+            for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+                for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                    if ((up_spike_mask[r] & (0x01U << c)) == 0) continue;
+                    for (int8_t dr = -ENV_MAG_ZONE_RADIUS; dr <= ENV_MAG_ZONE_RADIUS; dr++) {
+                        int8_t nr = (int8_t)r + dr;
+                        if (nr < 0 || nr >= MATRIX_ROWS) continue;
+                        for (int8_t dc = -ENV_MAG_ZONE_RADIUS; dc <= ENV_MAG_ZONE_RADIUS; dc++) {
+                            int8_t nc = (int8_t)c + dc;
+                            if (nc < 0 || nc >= MATRIX_COLS) continue;
+                            if ((analog_matrix_mask[nr] & (0x01U << nc)) == 0) continue;
+                            if ((env_mag_zone_mute[nr] & (0x01U << nc)) == 0) {
+                                env_mag_zone_mute[nr] |= (0x01U << nc);
+                                env_mag[nr][nc].stable_ref = env_mag[nr][nc].latest_raw;
+                                env_mag[nr][nc].stable_ms  = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!had_zone) env_mag_zone_start = timer_read32();
         }
     }
 
+    // Apply full-board or localized zone mute BEFORE socd_action() copies analog_raw_matrix -> raw_matrix
     if (env_mag_muted) {
         extern matrix_row_t analog_raw_matrix[MATRIX_ROWS];
         for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
@@ -573,6 +710,23 @@ static void env_mag_compensation_task(void) {
                 analog_key_matrix[r][c].last_travel = 0;
             }
         }
+    } else if (env_mag_zone_start != 0) {
+        extern matrix_row_t analog_raw_matrix[MATRIX_ROWS];
+        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+            if (env_mag_zone_mute[r] == 0) continue;
+            analog_raw_matrix[r] &= ~env_mag_zone_mute[r];
+            for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                if ((env_mag_zone_mute[r] & (0x01U << c)) == 0) continue;
+                analog_key_matrix[r][c].state       = AKS_REGULAR_RELEASED;
+                analog_key_matrix[r][c].travel      = 0;
+                analog_key_matrix[r][c].last_travel = 0;
+            }
+        }
+    }
+
+    // Update 2D spatial CMR background (200 Hz) whenever not in full-board mute
+    if (!env_mag_muted) {
+        env_mag_update_cmr();
     }
 
     uint32_t dt = timer_elapsed32(env_mag_timer);
@@ -587,7 +741,11 @@ static void env_mag_compensation_task(void) {
     uint8_t  down_shifted_keys = 0;
     bool     any_deep_down     = false;
 
-    // Pass 1: update per-key stability timers and collect board-wide magnetic shift statistics
+    uint8_t  zone_total        = 0;
+    uint8_t  zone_stable       = 0;
+    bool     zone_deep_down    = false;
+
+    // Pass 1: update per-key stability timers and collect board/zone shift statistics
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
@@ -601,6 +759,14 @@ static void env_mag_compensation_task(void) {
                 em->stable_ms  = 0;
             } else if (em->stable_ms < 2000) {
                 em->stable_ms = (em->stable_ms + dt > 2000) ? 2000 : (uint16_t)(em->stable_ms + dt);
+            }
+
+            if (env_mag_zone_mute[r] & (0x01U << c)) {
+                zone_total++;
+                if (em->stable_ms >= ENV_MAG_MUTE_SETTLE_MS) {
+                    zone_stable++;
+                    if (raw < ENV_MAG_MIN_REST_VALUE) zone_deep_down = true;
+                }
             }
 
             if (em->stable_ms >= req_stable_ms) {
@@ -633,6 +799,26 @@ static void env_mag_compensation_task(void) {
         return;
     }
 
+    // Settle localized zone mute once the affected zone stabilizes for 250ms (or timeout)
+    if (env_mag_zone_start != 0 && zone_total > 0) {
+        bool zone_still = (zone_stable == zone_total);
+        bool zone_tout  = (timer_elapsed32(env_mag_zone_start) >= ENV_MAG_MUTE_MAX_MS);
+        if ((zone_still && !zone_deep_down) || zone_tout) {
+            for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+                if (env_mag_zone_mute[r] == 0) continue;
+                for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                    if ((env_mag_zone_mute[r] & (0x01U << c)) == 0) continue;
+                    uint16_t raw = env_mag[r][c].latest_raw;
+                    if (raw >= ENV_MAG_MIN_REST_VALUE && raw <= VALID_ANALOG_RAW_VALUE_MAX) {
+                        env_mag_rezero_key_ram(r, c, raw);
+                    }
+                }
+            }
+            memset(env_mag_zone_mute, 0, sizeof(env_mag_zone_mute));
+            env_mag_zone_start = 0;
+        }
+    }
+
     // Channel B: correlated multi-key environmental magnetic shift (e.g., placing on or lifting off a laptop)
     uint8_t total_shift = up_shifted_keys + down_shifted_keys;
     bool    multi_shift = (total_shift >= ENV_MAG_MIN_SHIFTED_KEYS) ||
@@ -653,14 +839,31 @@ static void env_mag_compensation_task(void) {
 
             int32_t expected_rest = (int32_t)calib_values[r][c].zero_travel + ZERO_TRAVEL_DEAD_ZONE;
             if ((int32_t)raw - expected_rest > ENV_MAG_SHIFT_THRESHOLD) {
-                uint16_t new_zero = (raw > ZERO_TRAVEL_DEAD_ZONE) ? (raw - ZERO_TRAVEL_DEAD_ZONE) : raw;
-                apply_ram_zero_shift(r, c, new_zero);
+                env_mag_rezero_key_ram(r, c, raw);
+            }
+        }
+    }
 
+    // v4: Ultra-gentle slow baseline drift tracker (5 ADC/s max, only when idle >= 1s and released)
+    if (timer_elapsed32(env_mag_slow_timer) >= ENV_MAG_SLOW_DRIFT_INTERVAL_MS) {
+        env_mag_slow_timer = timer_read32();
+        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+            for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
                 analog_key_t *k = &analog_key_matrix[r][c];
-                k->value        = raw;
-                k->last_val     = raw;
-                k->travel       = 0;
-                k->last_travel  = 0;
+                if (k->state != AKS_REGULAR_RELEASED) continue;
+                env_mag_key_t *em  = &env_mag[r][c];
+                uint16_t       raw = em->latest_raw;
+                if (em->stable_ms < ENV_MAG_SLOW_DRIFT_STABLE_MS || raw < ENV_MAG_MIN_REST_VALUE || raw > VALID_ANALOG_RAW_VALUE_MAX) continue;
+
+                int32_t expected_rest = (int32_t)calib_values[r][c].zero_travel + ZERO_TRAVEL_DEAD_ZONE;
+                int32_t diff          = (int32_t)raw - expected_rest;
+                int32_t adiff         = (diff < 0) ? -diff : diff;
+                if (adiff >= ENV_MAG_SLOW_DRIFT_MIN && adiff <= ENV_MAG_SLOW_DRIFT_MAX) {
+                    uint16_t cur_z = calib_values[r][c].zero_travel;
+                    uint16_t new_z = (diff > 0) ? (cur_z + 1) : (cur_z > 0 ? cur_z - 1 : 0);
+                    apply_ram_zero_shift(r, c, new_z);
+                }
             }
         }
     }
@@ -872,11 +1075,18 @@ bool update_raw_value(uint8_t row, uint8_t col, uint16_t value) {
 
     analog_key_t *k = &analog_key_matrix[row][col];
 
-    if (abs(k->last_val - value) < 5) return false;
+    // Apply v4 real-time 2D spatial common-mode background subtraction for travel computation,
+    // while keeping k->value as the true raw ADC for diagnostic visibility.
+    int32_t adj = (int32_t)value - (int32_t)env_mag_cmr[row][col];
+    if (adj < VALID_ANALOG_RAW_VALUE_MIN) adj = VALID_ANALOG_RAW_VALUE_MIN;
+    if (adj > VALID_ANALOG_RAW_VALUE_MAX) adj = VALID_ANALOG_RAW_VALUE_MAX;
+    uint16_t eff_value = (uint16_t)adj;
 
-    k->last_val = value;
-    k->value    = value;
-    k->travel   = convert_to_travel(row, col, value);
+    k->value = value;
+    if (abs((int32_t)k->last_val - (int32_t)eff_value) < 5) return false;
+
+    k->last_val = eff_value;
+    k->travel   = convert_to_travel(row, col, eff_value);
 
     if (k->travel == k->last_travel) return false;
 
