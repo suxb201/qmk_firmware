@@ -48,7 +48,7 @@
 #endif
 
 #ifndef VALID_ANALOG_RAW_VALUE_MAX
-#    define VALID_ANALOG_RAW_VALUE_MAX 4080
+#    define VALID_ANALOG_RAW_VALUE_MAX 4090
 #endif
 
 // Automatic environmental magnetic-field compensation (RAM-only, preserves EEPROM span)
@@ -62,6 +62,22 @@
 
 #ifndef ENV_MAG_SHIFT_THRESHOLD
 #    define ENV_MAG_SHIFT_THRESHOLD 15
+#endif
+
+#ifndef ENV_MAG_TRANSIENT_UP_DELTA
+#    define ENV_MAG_TRANSIENT_UP_DELTA 30
+#endif
+
+#ifndef ENV_MAG_TRANSIENT_SINGLE_UP
+#    define ENV_MAG_TRANSIENT_SINGLE_UP 60
+#endif
+
+#ifndef ENV_MAG_MUTE_SETTLE_MS
+#    define ENV_MAG_MUTE_SETTLE_MS 250
+#endif
+
+#ifndef ENV_MAG_MUTE_MAX_MS
+#    define ENV_MAG_MUTE_MAX_MS 3000
 #endif
 
 #ifndef ENV_MAG_UP_STABLE_MS
