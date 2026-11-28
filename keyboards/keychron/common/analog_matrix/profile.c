@@ -200,7 +200,7 @@ bool profile_set_traval(uint8_t prof_idx, uint8_t mode, uint8_t act_pt, uint8_t 
         prof->global.act_pt             = act_pt;
         prof->global.rpd_trig_sen       = sens;
         prof->global.rpd_trig_sen_deact = rls_sens;
-        memset(row, 0xFF, sizeof(row[0]) * MATRIX_ROWS);
+        if (prof_idx == profile_get_current_index()) update_travel_configs();
     } else {
         for (uint8_t r = 0; r < MATRIX_ROWS; r++)
             for (uint8_t c = 0; c < MATRIX_COLS; c++) {

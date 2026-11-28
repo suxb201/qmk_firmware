@@ -134,6 +134,17 @@ static uint32_t calib_ind_timer = 0;
 static uint8_t  last_calib_row  = 0xFF;
 static uint8_t  last_calib_col  = 0xFF;
 
+typedef struct {
+    uint16_t latest_raw;
+    uint16_t stable_ref;
+    uint16_t stable_ms;
+} env_mag_key_t;
+
+static env_mag_key_t env_mag[MATRIX_ROWS][MATRIX_COLS];
+static uint32_t      env_mag_timer = 0;
+
+static void env_mag_init(void);
+
 uint32_t debug_interval = 0;
 
 uint8_t analog_matrix_get_travel(uint8_t row, uint8_t col) {
@@ -141,20 +152,17 @@ uint8_t analog_matrix_get_travel(uint8_t row, uint8_t col) {
 }
 
 static uint8_t convert_to_travel(uint8_t row, uint8_t col, uint16_t value) {
-#define DEAD_ZONE 30
     uint16_t travel;
-    int16_t  delta = calib_values[row][col].zero_travel - DEAD_ZONE - value;
-
-    if (delta < 0) delta = 0;
 
     calibrated_value_t *p_calib = &calib_values[row][col];
 
-    int16_t  offset = p_calib->zero_travel - REF_ZERO_TRAVEL;
-    uint16_t x      = value - offset;
+    int32_t offset = (int32_t)p_calib->zero_travel - REF_ZERO_TRAVEL;
+    int32_t x      = (int32_t)value - offset;
 
     if (x > REF_ZERO_TRAVEL) return 0;
+    if (x < 500) x = 500;
 
-    travel = (uint16_t)((TRAVEL_POLYNOMIAL(x) - TRAVEL_POLYNOMIAL(REF_ZERO_TRAVEL)) * scale_factor[row][col] * TRAVEL_SCALE + 0.5);
+    travel = (uint16_t)((TRAVEL_POLYNOMIAL((float)x) - TRAVEL_POLYNOMIAL((float)REF_ZERO_TRAVEL)) * scale_factor[row][col] * TRAVEL_SCALE + 0.5f);
     if (travel > (FULL_TRAVEL_UNIT + 1) * TRAVEL_SCALE - 1) travel = (FULL_TRAVEL_UNIT + 1) * TRAVEL_SCALE - 1;
 
     return travel & 0xFF;
@@ -247,47 +255,51 @@ static void update_default_travel(void) {
 static inline void update_scale_factor(uint8_t row, uint8_t col) {
     calibrated_value_t *p_calib = &calib_values[row][col];
 
-    if (calibrated | CALI_FULL_TRAVEL) {
-        int16_t offset      = p_calib->zero_travel - REF_ZERO_TRAVEL;
-        uint16_t x          = p_calib->full_travel - offset;
+    if (calibrated & CALI_FULL_TRAVEL) {
+        int32_t offset      = (int32_t)p_calib->zero_travel - REF_ZERO_TRAVEL;
+        int32_t x           = (int32_t)p_calib->full_travel - offset;
+        if (x < 500) x = 500;
 
-        float    full_travel = (TRAVEL_POLYNOMIAL(x) - TRAVEL_POLYNOMIAL(REF_ZERO_TRAVEL));
-        scale_factor[row][col]   = FULL_TRAVEL_UNIT / full_travel;
+        float full_travel = (TRAVEL_POLYNOMIAL((float)x) - TRAVEL_POLYNOMIAL((float)REF_ZERO_TRAVEL));
+        scale_factor[row][col] = (full_travel > 1.0f) ? (FULL_TRAVEL_UNIT / full_travel) : 1.0f;
     } else
         scale_factor[row][col] = 1.0f;
-
 }
 
 static void update_scale_factors(void) {
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             update_scale_factor(r, c);
-
         }
     }
+}
+
+static inline uint16_t get_calibrated_span(uint8_t row, uint8_t col) {
+    uint16_t sz = saved_calib_values[row][col].zero_travel;
+    uint16_t sf = saved_calib_values[row][col].full_travel;
+    if (sz > sf) {
+        uint16_t span = sz - sf;
+        if (span >= 700 && span <= 1600) {
+            return span;
+        }
+    }
+    return DEFAULT_FULL_RANGE;
+}
+
+static inline void apply_ram_zero_shift(uint8_t row, uint8_t col, uint16_t new_zero) {
+    uint16_t span = get_calibrated_span(row, col);
+    if (new_zero > VALID_ANALOG_RAW_VALUE_MAX) new_zero = VALID_ANALOG_RAW_VALUE_MAX;
+    if (new_zero <= span + VALID_ANALOG_RAW_VALUE_MIN) {
+        new_zero = span + VALID_ANALOG_RAW_VALUE_MIN;
+    }
+    calib_values[row][col].zero_travel = new_zero;
+    calib_values[row][col].full_travel = new_zero - span;
+    update_scale_factor(row, col);
 }
 
 void analog_matrix_eeprom_update(const void *buf, void *addr, size_t len) {
     addr += EECONFIG_BASE_ANALOG_MATRIX;
     eeprom_update_block(buf, addr, len);
-}
-
-static void save_calibration_value(uint8_t row, uint8_t col) {
-    static uint8_t eeprom_calibrated;
-
-    if (eeprom_calibrated != calibrated) {
-        eeprom_calibrated = calibrated;
-        he_eeprom_write_block(&calibrated, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATION), 1);
-    }
-
-    uint32_t offset = OFFSET_CALIBRATED_DATA_START + (&saved_calib_values[row][col]-&saved_calib_values[0][0])* sizeof(saved_calib_values[0][0]);
-    he_eeprom_write_block(&saved_calib_values[row][col], (void *)(EXTERNAL_EEPROM_OFFSET + offset), sizeof(saved_calib_values[0][0]));
-
-    // Save a copy to emulated EEPROM
-    if (!eeconfig_is_kb_datablock_valid()) eeprom_update_dword(EECONFIG_KEYBOARD, (EECONFIG_KB_DATA_VERSION));
-
-    analog_matrix_eeprom_update(&calibrated, (void *)OFFSET_CALIBRATION, 1);
-    analog_matrix_eeprom_update(&saved_calib_values[row][col], (void *)offset, sizeof(saved_calib_values[0][0]));
 }
 
 static void save_calibration_values(void) {
@@ -389,21 +401,20 @@ static bool calibrate(void) {
                 uint16_t avg_val = sum / CAL_SAMPL_CNT;
 
                 // Check validity
-                if (avg_val > VALID_ANALOG_RAW_VALUE_MAX || avg_val < DEFAULT_ZERO_TRAVEL_VALUE - DEFAULT_FULL_RANGE / 5) {
+                if (avg_val > VALID_ANALOG_RAW_VALUE_MAX || avg_val < ENV_MAG_MIN_REST_VALUE) {
                     if (cali_state == CALIB_ZERO_TRAVEL_POWER_ON) valid = false;
                     manual_calib_zero_invalid[r] |= 0x01 << c;
-                    if (avg_val < DEFAULT_ZERO_TRAVEL_VALUE - DEFAULT_FULL_RANGE / 5 && cali_state == CALIB_ZERO_TRAVEL_POWER_ON) {
+                    if (avg_val < ENV_MAG_MIN_REST_VALUE && cali_state == CALIB_ZERO_TRAVEL_POWER_ON) {
                         auto_calib[r][c].pressed = true;
                     }
                 } else {
-                    // new_calibrated_value[r][c] = avg_val;
                     avg_val -= ZERO_TRAVEL_DEAD_ZONE;
-                    if (abs(avg_val - calib_values[r][c].zero_travel) > 30) {
-                        auto_calib[r][c].new_calib_value = true;
-                        // Update calibration value
+                    if (cali_state == CALIB_ZERO_TRAVEL_MANUAL) {
                         calib_values[r][c].zero_travel = avg_val;
-
-                        if (cali_state == CALIB_ZERO_TRAVEL_POWER_ON) calib_values[r][c].full_travel = avg_val - DEFAULT_FULL_RANGE;
+                    } else if (abs((int32_t)avg_val - (int32_t)calib_values[r][c].zero_travel) > ENV_MAG_SHIFT_THRESHOLD) {
+                        auto_calib[r][c].new_calib_value = true;
+                        // Preserve calibrated full-stroke span while adapting RAM zero-point to current magnetic environment
+                        apply_ram_zero_shift(r, c, avg_val);
                     }
                 }
             }
@@ -439,6 +450,7 @@ static bool calibrate(void) {
 
     if (update) {
         save_calibration_values();
+        env_mag_init();
 
         switch (cali_state) {
             case CALIB_ZERO_TRAVEL_POWER_ON:
@@ -451,6 +463,7 @@ static bool calibrate(void) {
         }
 
     } else if (cali_state == CALIB_ZERO_TRAVEL_POWER_ON) {
+        update_scale_factors();
         cali_state = CALIB_OFF;
     }
 
@@ -469,14 +482,123 @@ void calibration_validate(void) {
         }
 }
 
+static void env_mag_init(void) {
+    memset(env_mag, 0, sizeof(env_mag));
+    env_mag_timer = timer_read32();
+}
+
+static void env_mag_compensation_task(void) {
+    if (cali_state != CALIB_OFF) return;
+    uint32_t dt = timer_elapsed32(env_mag_timer);
+    if (dt < ENV_MAG_SAMPLE_INTERVAL_MS) return;
+    if (dt > 200) dt = ENV_MAG_SAMPLE_INTERVAL_MS;
+    env_mag_timer = timer_read32();
+
+    uint8_t total_keys        = 0;
+    uint8_t stable_keys       = 0;
+    uint8_t up_shifted_keys   = 0;
+    uint8_t down_shifted_keys = 0;
+    bool    any_deep_down     = false;
+
+    // Pass 1: update per-key stability timers and collect board-wide magnetic shift statistics
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+            if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
+            uint16_t raw = env_mag[r][c].latest_raw;
+            if (raw < VALID_ANALOG_RAW_VALUE_MIN || raw > VALID_ANALOG_RAW_VALUE_MAX) continue;
+            total_keys++;
+
+            env_mag_key_t *em = &env_mag[r][c];
+            if (em->stable_ref == 0 || abs((int32_t)raw - (int32_t)em->stable_ref) > ENV_MAG_JITTER_THRESHOLD) {
+                em->stable_ref = raw;
+                em->stable_ms  = 0;
+            } else if (em->stable_ms < 2000) {
+                em->stable_ms = (em->stable_ms + dt > 2000) ? 2000 : (uint16_t)(em->stable_ms + dt);
+            }
+
+            if (em->stable_ms >= ENV_MAG_GLOBAL_STABLE_MS) {
+                stable_keys++;
+                int32_t expected_rest = (int32_t)calib_values[r][c].zero_travel + ZERO_TRAVEL_DEAD_ZONE;
+                int32_t diff          = (int32_t)raw - expected_rest;
+
+                if (diff > ENV_MAG_SHIFT_THRESHOLD) {
+                    up_shifted_keys++;
+                } else if (diff < -ENV_MAG_SHIFT_THRESHOLD) {
+                    down_shifted_keys++;
+                    if (raw < ENV_MAG_MIN_REST_VALUE) {
+                        any_deep_down = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (total_keys == 0) return;
+
+    // Channel B: correlated multi-key environmental magnetic shift (e.g., placing on or lifting off a laptop)
+    bool    board_still = ((uint32_t)stable_keys * 100U >= (uint32_t)total_keys * ENV_MAG_MIN_STABLE_RATIO_PCT);
+    uint8_t total_shift = up_shifted_keys + down_shifted_keys;
+    bool    multi_shift = (total_shift >= ENV_MAG_MIN_SHIFTED_KEYS) ||
+                          (up_shifted_keys >= ENV_MAG_MIN_BIDIR_KEYS && down_shifted_keys >= ENV_MAG_MIN_BIDIR_KEYS);
+
+    if (board_still && multi_shift && !any_deep_down) {
+        for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+            for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+                if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
+                uint16_t raw = env_mag[r][c].latest_raw;
+                if (raw < ENV_MAG_MIN_REST_VALUE || raw > VALID_ANALOG_RAW_VALUE_MAX) continue;
+
+                uint16_t new_zero = (raw > ZERO_TRAVEL_DEAD_ZONE) ? (raw - ZERO_TRAVEL_DEAD_ZONE) : raw;
+                apply_ram_zero_shift(r, c, new_zero);
+
+                // Reset analog state so the next matrix scan cleanly emits any needed key-up event
+                analog_key_t *k = &analog_key_matrix[r][c];
+                k->value        = raw;
+                k->last_val     = raw;
+                k->travel       = 0;
+                k->last_travel  = 0;
+                k->state        = AKS_REGULAR_RELEASED;
+            }
+        }
+        return;
+    }
+
+    // Channel A: single/local key upward-only drift (human fingers cannot pull a switch above its top stop)
+    for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
+        for (uint8_t c = 0; c < MATRIX_COLS; c++) {
+            if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
+            env_mag_key_t *em  = &env_mag[r][c];
+            uint16_t       raw = em->latest_raw;
+            if (em->stable_ms < ENV_MAG_UP_STABLE_MS || raw < ENV_MAG_MIN_REST_VALUE || raw > VALID_ANALOG_RAW_VALUE_MAX) continue;
+
+            int32_t expected_rest = (int32_t)calib_values[r][c].zero_travel + ZERO_TRAVEL_DEAD_ZONE;
+            if ((int32_t)raw - expected_rest > ENV_MAG_SHIFT_THRESHOLD) {
+                uint16_t new_zero = (raw > ZERO_TRAVEL_DEAD_ZONE) ? (raw - ZERO_TRAVEL_DEAD_ZONE) : raw;
+                apply_ram_zero_shift(r, c, new_zero);
+
+                analog_key_t *k = &analog_key_matrix[r][c];
+                k->value        = raw;
+                k->last_val     = raw;
+                k->travel       = 0;
+                k->last_travel  = 0;
+            }
+        }
+    }
+}
+
 void auto_calibration_init(void) {
     for (uint8_t r = 0; r < MATRIX_ROWS; r++)
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             memset(&auto_calib[r][c], 0, sizeof(auto_calib[0][0]));
         }
+    env_mag_init();
 }
 
 void auto_caliration_check(uint8_t row, uint8_t col, uint16_t value) {
+    // Once manual full-travel calibration is saved in EEPROM, never overwrite EEPROM during typing
+    // (prevents EEPROM wear/corruption and preserves manual calibration; RAM tracking handles drift).
+    if (calibrated & CALI_FULL_TRAVEL) return;
+
     calibration_t *p = &auto_calib[row][col];
 
     switch (p->state) {
@@ -540,19 +662,7 @@ void auto_caliration_check(uint8_t row, uint8_t col, uint16_t value) {
                 if (abs(p->value.zero_travel - calib_values[row][col].zero_travel) > 10 || abs(p->value.full_travel + BOTTOM_JITTER - calib_values[row][col].full_travel) > 30) {
                     calib_values[row][col].zero_travel = p->value.zero_travel;
                     calib_values[row][col].full_travel = p->value.full_travel + BOTTOM_JITTER;
-
-                    if (abs(saved_calib_values[row][col].zero_travel - calib_values[row][col].zero_travel) > 15 || abs(saved_calib_values[row][col].full_travel - calib_values[row][col].full_travel) > 50) {
-                        /* Save */
-                        saved_calib_values[row][col].zero_travel = calib_values[row][col].zero_travel;
-                        saved_calib_values[row][col].full_travel = calib_values[row][col].full_travel;
-                        save_calibration_value(row, col);
-                    } else {
-                        calib_values[row][col].full_travel = p->value.full_travel - 15;
-                    }
-
-                    update_default_travel();
-                    update_travel_configs();
-                    update_scale_factors();
+                    update_scale_factor(row, col);
                 }
             }
             break;
@@ -670,6 +780,8 @@ void analog_matrix_init(void) {
 
 bool update_raw_value(uint8_t row, uint8_t col, uint16_t value) {
     if (value < VALID_ANALOG_RAW_VALUE_MIN || value > VALID_ANALOG_RAW_VALUE_MAX) return false;
+
+    env_mag[row][col].latest_raw = value;
 
     if (cali_state) {
         calibrate_values[row][col][cur_calib] = value;
@@ -808,6 +920,7 @@ bool get_realtime_travel(uint8_t *data) {
 
 void analog_matrix_task(void) {
     calibrate();
+    env_mag_compensation_task();
     profile_indication_timer_check();
     socd_action();
 #ifdef JOYSTICK_ENABLE

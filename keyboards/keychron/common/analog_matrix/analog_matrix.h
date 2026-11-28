@@ -44,11 +44,48 @@
 #define DEFAULT_FULL_TRAVEL_VALUE (DEFAULT_ZERO_TRAVEL_VALUE - DEFAULT_FULL_RANGE)
 
 #ifndef VALID_ANALOG_RAW_VALUE_MIN
-#    define VALID_ANALOG_RAW_VALUE_MIN 1200
+#    define VALID_ANALOG_RAW_VALUE_MIN 800
 #endif
 
 #ifndef VALID_ANALOG_RAW_VALUE_MAX
-#    define VALID_ANALOG_RAW_VALUE_MAX 3500
+#    define VALID_ANALOG_RAW_VALUE_MAX 4080
+#endif
+
+// Automatic environmental magnetic-field compensation (RAM-only, preserves EEPROM span)
+#ifndef ENV_MAG_SAMPLE_INTERVAL_MS
+#    define ENV_MAG_SAMPLE_INTERVAL_MS 50
+#endif
+
+#ifndef ENV_MAG_JITTER_THRESHOLD
+#    define ENV_MAG_JITTER_THRESHOLD 6
+#endif
+
+#ifndef ENV_MAG_SHIFT_THRESHOLD
+#    define ENV_MAG_SHIFT_THRESHOLD 15
+#endif
+
+#ifndef ENV_MAG_UP_STABLE_MS
+#    define ENV_MAG_UP_STABLE_MS 350
+#endif
+
+#ifndef ENV_MAG_GLOBAL_STABLE_MS
+#    define ENV_MAG_GLOBAL_STABLE_MS 400
+#endif
+
+#ifndef ENV_MAG_MIN_SHIFTED_KEYS
+#    define ENV_MAG_MIN_SHIFTED_KEYS 8
+#endif
+
+#ifndef ENV_MAG_MIN_BIDIR_KEYS
+#    define ENV_MAG_MIN_BIDIR_KEYS 3
+#endif
+
+#ifndef ENV_MAG_MIN_REST_VALUE
+#    define ENV_MAG_MIN_REST_VALUE 2500
+#endif
+
+#ifndef ENV_MAG_MIN_STABLE_RATIO_PCT
+#    define ENV_MAG_MIN_STABLE_RATIO_PCT 95
 #endif
 
 #ifndef STATIC_HYSTERESIS
