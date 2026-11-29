@@ -520,8 +520,17 @@ static void env_mag_rezero_all_ram(void) {
         for (uint8_t c = 0; c < MATRIX_COLS; c++) {
             if ((analog_matrix_mask[r] & (0x01U << c)) == 0) continue;
             uint16_t raw = env_mag[r][c].latest_raw;
-            if (raw < ENV_MAG_MIN_REST_VALUE || raw > VALID_ANALOG_RAW_VALUE_MAX) continue;
-            env_mag_rezero_key_ram(r, c, raw);
+            if (raw >= ENV_MAG_MIN_REST_VALUE && raw <= VALID_ANALOG_RAW_VALUE_MAX) {
+                env_mag_rezero_key_ram(r, c, raw);
+            } else if (raw >= VALID_ANALOG_RAW_VALUE_MIN && raw < ENV_MAG_MIN_REST_VALUE) {
+                // Key is currently being pressed by the user during unlock: restore clean EEPROM baseline
+                // in RAM if available so releasing it won't cause a false upward spike against an old laptop zero.
+                uint16_t sz = saved_calib_values[r][c].zero_travel;
+                if (sz >= 2800 && sz <= 3300) {
+                    apply_ram_zero_shift(r, c, sz);
+                    env_mag_cmr[r][c] = 0;
+                }
+            }
         }
     }
     memset(env_mag_zone_mute, 0, sizeof(env_mag_zone_mute));
@@ -735,15 +744,16 @@ static void env_mag_compensation_task(void) {
     env_mag_timer = timer_read32();
 
     uint16_t req_stable_ms     = env_mag_muted ? ENV_MAG_MUTE_SETTLE_MS : ENV_MAG_GLOBAL_STABLE_MS;
+    int32_t  jitter_thr        = env_mag_muted ? ENV_MAG_MUTE_JITTER_THRESHOLD : ENV_MAG_JITTER_THRESHOLD;
     uint8_t  total_keys        = 0;
     uint8_t  stable_keys       = 0;
     uint8_t  up_shifted_keys   = 0;
     uint8_t  down_shifted_keys = 0;
-    bool     any_deep_down     = false;
+    uint8_t  deep_down_keys    = 0;
 
     uint8_t  zone_total        = 0;
     uint8_t  zone_stable       = 0;
-    bool     zone_deep_down    = false;
+    uint8_t  zone_deep_down    = 0;
 
     // Pass 1: update per-key stability timers and collect board/zone shift statistics
     for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
@@ -754,7 +764,7 @@ static void env_mag_compensation_task(void) {
             total_keys++;
 
             env_mag_key_t *em = &env_mag[r][c];
-            if (em->stable_ref == 0 || abs((int32_t)raw - (int32_t)em->stable_ref) > ENV_MAG_JITTER_THRESHOLD) {
+            if (em->stable_ref == 0 || abs((int32_t)raw - (int32_t)em->stable_ref) > jitter_thr) {
                 em->stable_ref = raw;
                 em->stable_ms  = 0;
             } else if (em->stable_ms < 2000) {
@@ -765,7 +775,7 @@ static void env_mag_compensation_task(void) {
                 zone_total++;
                 if (em->stable_ms >= ENV_MAG_MUTE_SETTLE_MS) {
                     zone_stable++;
-                    if (raw < ENV_MAG_MIN_REST_VALUE) zone_deep_down = true;
+                    if (raw < ENV_MAG_MIN_REST_VALUE) zone_deep_down++;
                 }
             }
 
@@ -779,7 +789,7 @@ static void env_mag_compensation_task(void) {
                 } else if (diff < -ENV_MAG_SHIFT_THRESHOLD) {
                     down_shifted_keys++;
                     if (raw < ENV_MAG_MIN_REST_VALUE) {
-                        any_deep_down = true;
+                        deep_down_keys++;
                     }
                 }
             }
@@ -788,22 +798,25 @@ static void env_mag_compensation_task(void) {
 
     if (total_keys == 0) return;
 
-    bool board_still = ((uint32_t)stable_keys * 100U >= (uint32_t)total_keys * ENV_MAG_MIN_STABLE_RATIO_PCT);
-
     if (env_mag_muted) {
-        bool timed_out = (timer_elapsed32(env_mag_mute_start) >= ENV_MAG_MUTE_MAX_MS);
-        if ((board_still && !any_deep_down) || timed_out) {
+        // Unlock as soon as >=75% of keys have settled for 100ms — never let 1..5 keys being typed block unlock!
+        bool chassis_still = ((uint32_t)stable_keys * 100U >= (uint32_t)total_keys * ENV_MAG_MUTE_STABLE_RATIO_PCT);
+        bool timed_out     = (timer_elapsed32(env_mag_mute_start) >= ENV_MAG_MUTE_MAX_MS);
+        if ((chassis_still && deep_down_keys < 6) || timed_out) {
             env_mag_rezero_all_ram();
             env_mag_muted = false;
         }
         return;
     }
 
-    // Settle localized zone mute once the affected zone stabilizes for 250ms (or timeout)
+    bool board_still   = ((uint32_t)stable_keys * 100U >= (uint32_t)total_keys * ENV_MAG_MIN_STABLE_RATIO_PCT);
+    bool any_deep_down = (deep_down_keys > 0);
+
+    // Settle localized zone mute once >=75% of the affected zone stabilizes for 100ms (or timeout)
     if (env_mag_zone_start != 0 && zone_total > 0) {
-        bool zone_still = (zone_stable == zone_total);
+        bool zone_still = ((uint32_t)zone_stable * 100U >= (uint32_t)zone_total * ENV_MAG_MUTE_STABLE_RATIO_PCT);
         bool zone_tout  = (timer_elapsed32(env_mag_zone_start) >= ENV_MAG_MUTE_MAX_MS);
-        if ((zone_still && !zone_deep_down) || zone_tout) {
+        if ((zone_still && zone_deep_down < 3) || zone_tout) {
             for (uint8_t r = 0; r < MATRIX_ROWS; r++) {
                 if (env_mag_zone_mute[r] == 0) continue;
                 for (uint8_t c = 0; c < MATRIX_COLS; c++) {

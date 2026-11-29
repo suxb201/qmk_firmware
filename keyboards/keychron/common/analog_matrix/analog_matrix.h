@@ -53,11 +53,15 @@
 
 // Automatic environmental magnetic-field compensation (RAM-only, preserves EEPROM span)
 #ifndef ENV_MAG_SAMPLE_INTERVAL_MS
-#    define ENV_MAG_SAMPLE_INTERVAL_MS 50
+#    define ENV_MAG_SAMPLE_INTERVAL_MS 20
 #endif
 
 #ifndef ENV_MAG_JITTER_THRESHOLD
 #    define ENV_MAG_JITTER_THRESHOLD 6
+#endif
+
+#ifndef ENV_MAG_MUTE_JITTER_THRESHOLD
+#    define ENV_MAG_MUTE_JITTER_THRESHOLD 10
 #endif
 
 #ifndef ENV_MAG_SHIFT_THRESHOLD
@@ -73,11 +77,15 @@
 #endif
 
 #ifndef ENV_MAG_MUTE_SETTLE_MS
-#    define ENV_MAG_MUTE_SETTLE_MS 250
+#    define ENV_MAG_MUTE_SETTLE_MS 100
 #endif
 
 #ifndef ENV_MAG_MUTE_MAX_MS
-#    define ENV_MAG_MUTE_MAX_MS 3000
+#    define ENV_MAG_MUTE_MAX_MS 800
+#endif
+
+#ifndef ENV_MAG_MUTE_STABLE_RATIO_PCT
+#    define ENV_MAG_MUTE_STABLE_RATIO_PCT 75
 #endif
 
 // v4: 2D spatial common-mode rejection (real-time degaussing for smooth moving magnetic fields)
